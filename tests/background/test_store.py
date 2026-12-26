@@ -206,3 +206,73 @@ def test_list_views_uses_spec_created_at_when_runtime_is_corrupted(runtime):
     views = store.list_views()
 
     assert [view.spec.id for view in views] == ["b9999995", "b9999994"]
+
+
+def _create_output_task(store: BackgroundTaskStore, runtime, task_id: str) -> None:
+    spec = TaskSpec(
+        id=task_id,
+        kind="bash",
+        session_id=runtime.session.id,
+        description="unicode output",
+        tool_call_id=f"call-{task_id}",
+        command="echo unicode",
+        shell_name="bash",
+        shell_path="/bin/bash",
+        cwd=str(runtime.session.work_dir),
+        timeout_s=60,
+    )
+    store.create_task(spec)
+
+
+def test_read_output_does_not_split_multibyte_utf8(runtime):
+    store = BackgroundTaskStore(runtime.session.context_file.parent / "tasks")
+    task_id = "b5555551"
+    _create_output_task(store, runtime, task_id)
+    text = "你好世界"
+    store.output_path(task_id).write_bytes(text.encode("utf-8"))
+
+    chunks: list[str] = []
+    offset = 0
+    for _ in range(10):
+        chunk = store.read_output(task_id, offset, 4, status="running")
+        chunks.append(chunk.text)
+        offset = chunk.next_offset
+        if chunk.eof:
+            break
+
+    assert "".join(chunks) == text
+    assert "\ufffd" not in "".join(chunks)
+    assert offset == len(text.encode())
+
+
+def test_read_output_and_tail_align_to_utf8_boundaries(runtime):
+    store = BackgroundTaskStore(runtime.session.context_file.parent / "tasks")
+    task_id = "b5555552"
+    _create_output_task(store, runtime, task_id)
+    raw = "你好世界".encode()
+    store.output_path(task_id).write_bytes(raw)
+
+    # Offset 4 lands inside the second character; the partial character is skipped.
+    chunk = store.read_output(task_id, 4, 100, status="running")
+    assert chunk.offset == 6
+    assert chunk.text == "世界"
+    assert chunk.next_offset == len(raw)
+    assert chunk.eof is True
+
+    # A tail window that starts mid-character starts at the next character.
+    assert store.tail_output(task_id, max_bytes=5, max_lines=10) == "界"
+
+
+def test_read_output_preserves_malformed_trailing_bytes_at_eof(runtime):
+    store = BackgroundTaskStore(runtime.session.context_file.parent / "tasks")
+    task_id = "b5555553"
+    _create_output_task(store, runtime, task_id)
+    raw = b"ok\xe4\xbd"
+    store.output_path(task_id).write_bytes(raw)
+
+    chunk = store.read_output(task_id, 0, 100, status="running")
+
+    assert chunk.next_offset == len(raw)
+    assert chunk.eof is True
+    assert chunk.text.startswith("ok")
+    assert "\ufffd" in chunk.text

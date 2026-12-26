@@ -27,6 +27,45 @@ def _validate_task_id(task_id: str) -> None:
         raise ValueError(f"Invalid task_id: {task_id!r}")
 
 
+def _utf8_continuation_prefix_len(data: bytes) -> int:
+    """Count leading UTF-8 continuation bytes in *data*.
+
+    Bounded to 3 (the maximum number of continuation bytes in a UTF-8
+    sequence) so malformed data cannot be skipped indefinitely.
+    """
+    count = 0
+    while count < len(data) and count < 3 and 0x80 <= data[count] <= 0xBF:
+        count += 1
+    return count
+
+
+def _trim_partial_utf8_suffix(data: bytes) -> bytes:
+    """Drop a trailing, incomplete UTF-8 sequence from *data*.
+
+    Returns *data* unchanged when it does not end with an incomplete
+    multi-byte sequence (including malformed trailing bytes).
+    """
+    end = len(data)
+    start = end - 1
+    # Walk back over up to three continuation bytes to the lead byte.
+    while start >= 0 and end - start <= 3 and 0x80 <= data[start] <= 0xBF:
+        start -= 1
+    if start < 0:
+        return data
+    lead = data[start]
+    if 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF4:
+        expected = 4
+    else:
+        return data
+    if end - start < expected:
+        return data[:start]
+    return data
+
+
 class BackgroundTaskStore:
     SPEC_FILE = "spec.json"
     RUNTIME_FILE = "runtime.json"
@@ -192,10 +231,32 @@ class BackgroundTaskStore:
             f.seek(0, os.SEEK_END)
             total_size = f.tell()
             bounded_offset = min(max(offset, 0), total_size)
+
+            # Align to a UTF-8 character boundary: if the offset lands inside a
+            # multi-byte sequence, skip its continuation bytes.
+            if bounded_offset > 0:
+                f.seek(bounded_offset)
+                bounded_offset += _utf8_continuation_prefix_len(f.read(3))
+
             f.seek(bounded_offset)
             content = f.read(max_bytes)
+            next_offset = bounded_offset + len(content)
+            if next_offset < total_size:
+                trimmed = _trim_partial_utf8_suffix(content)
+                if not trimmed and content and max_bytes > 0:
+                    # The window was too small to hold the first character;
+                    # widen it just enough to complete that character.
+                    f.seek(bounded_offset)
+                    content = f.read(max_bytes + 3)
+                    next_offset = bounded_offset + len(content)
+                if next_offset < total_size:
+                    trimmed = _trim_partial_utf8_suffix(content)
+                    if trimmed != content:
+                        content = trimmed
+                        next_offset = bounded_offset + len(content)
+            # When the read reaches EOF, keep any trailing malformed bytes so
+            # they are still surfaced as U+FFFD with eof=True.
 
-        next_offset = bounded_offset + len(content)
         return TaskOutputChunk(
             task_id=task_id,
             offset=bounded_offset,
@@ -214,6 +275,10 @@ class BackgroundTaskStore:
             f.seek(0, os.SEEK_END)
             total_size = f.tell()
             start = max(0, total_size - max_bytes)
+            # Don't start decoding in the middle of a multi-byte character.
+            if start > 0:
+                f.seek(start)
+                start += _utf8_continuation_prefix_len(f.read(3))
             f.seek(start)
             content = f.read()
 
